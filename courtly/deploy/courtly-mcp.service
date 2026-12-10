@@ -1,0 +1,15 @@
+[Unit]
+Description=courtly MCP server (CourtReserve tools for Claude)
+After=network-online.target
+
+[Service]
+WorkingDirectory=/root/courtly/app
+Environment=COURTLY_SESSION_FILE=/root/courtly/session
+Environment=COURTLY_ALLOWED_HOST=forecast.picklewith.me
+Environment=COURTLY_PORT=8110
+ExecStart=/root/courtly/.venv/bin/python -m courtly.mcp_server
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
