@@ -1,5 +1,8 @@
+import base64
+import binascii
 import json
 import os
+import re
 from urllib.parse import urlparse
 from integuru.models.request import Request
 from typing import Tuple, Dict, Optional, Any, List
@@ -10,6 +13,11 @@ excluded_keywords = (
     "datadog",
     "sentry",
     # "relic"
+)
+
+browser_identity_headers = (
+    "sec-ch-ua",
+    "user-agent",
 )
 
 excluded_header_keywords = (
@@ -49,7 +57,9 @@ def format_request(har_request: Dict[str, Any]) -> Request:
     headers = {
         header.get("name", ""): header.get("value", "")
         for header in har_request.get("headers", [])
-        if not any(keyword.lower() in header.get("name", "").lower() 
+        # HTTP/2 pseudo-headers (:authority, :path, ...) are not real headers
+        if not header.get("name", "").startswith(":")
+        and not any(keyword.lower() in header.get("name", "").lower()
                   for keyword in excluded_header_keywords)
     }
 
@@ -78,14 +88,105 @@ def format_request(har_request: Dict[str, Any]) -> Request:
     )
 
 
-def format_response(har_response: Dict[str, Any]) -> Dict[str, str]:
+LIVE_STREAM_LABEL = " (live stream)"
+
+
+def decode_content_text(content: Dict[str, Any]) -> str:
+    """
+    Returns the response body as text, decoding base64 bodies (common for
+    streamed and binary-ish responses in HAR files).
+    """
+    text = content.get("text", "") or ""
+    if text and content.get("encoding") == "base64":
+        try:
+            return base64.b64decode(text).decode("utf-8", "replace")
+        except (binascii.Error, ValueError):
+            return text
+    return text
+
+
+def is_event_stream(mime_type: str) -> bool:
+    return "text/event-stream" in (mime_type or "").lower()
+
+
+def parse_event_stream(text: str) -> List[Dict[str, str]]:
+    """
+    Parses a Server-Sent Events body into a list of {"event", "data"} dicts.
+    Multi-line data fields are joined with newlines, per the SSE spec.
+    """
+    events = []
+    for block in re.split(r"\r?\n\r?\n", text or ""):
+        event_name, data_lines = "message", []
+        for line in block.splitlines():
+            if line.startswith(":"):
+                continue
+            field, _, value = line.partition(":")
+            value = value[1:] if value.startswith(" ") else value
+            if field == "event":
+                event_name = value
+            elif field == "data":
+                data_lines.append(value)
+        if data_lines:
+            events.append({"event": event_name, "data": "\n".join(data_lines)})
+    return events
+
+
+def websocket_frames_text(entry: Dict[str, Any]) -> str:
+    """
+    Joins the text of WebSocket frames recorded by Chrome DevTools-style HARs
+    (entry["_webSocketMessages"]). Binary (opcode 2) frames are skipped.
+    """
+    frames = entry.get("_webSocketMessages") or []
+    return "\n".join(
+        f"{frame.get('type', '')}: {frame.get('data', '')}"
+        for frame in frames
+        if frame.get("opcode", 1) == 1
+    )
+
+
+def summarize_live_stream(entry: Dict[str, Any], max_len: int = 200) -> Optional[str]:
+    """
+    One-line summary of a live stream (SSE or WebSocket) so the LLM can tell
+    what the stream did, instead of a meaningless 30-char prefix.
+    Returns None when the entry is not a live stream.
+    """
+    content = entry.get("response", {}).get("content", {})
+    frames = entry.get("_webSocketMessages")
+    if frames:
+        sent = sum(1 for f in frames if f.get("type") == "send")
+        received = sum(1 for f in frames if f.get("type") == "receive")
+        first_text = next((f.get("data", "") for f in frames if f.get("opcode", 1) == 1), "")
+        summary = f"WebSocket: {sent} sent / {received} received; first frame: {first_text}"
+        return summary[:max_len]
+    if is_event_stream(content.get("mimeType", "")):
+        events = parse_event_stream(decode_content_text(content))
+        if not events:
+            return "SSE: no events"
+        counts: Dict[str, int] = {}
+        for event in events:
+            counts[event["event"]] = counts.get(event["event"], 0) + 1
+        names = ", ".join(f"{name} x{count}" for name, count in counts.items())
+        summary = f"SSE events: {names}; last: {events[-1]['data']}"
+        return summary[:max_len]
+    return None
+
+
+def format_response(har_response: Dict[str, Any], entry: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
     """
     Extracts and returns the content text and content type from a HAR response.
+    Base64 bodies are decoded, and WebSocket frames (if the entry has any) are
+    appended so dependency search can find values carried over the socket.
     """
     content = har_response.get("content", {})
+    text = decode_content_text(content)
+    mime_type = content.get("mimeType", "")
+    if entry and entry.get("_webSocketMessages"):
+        frames = websocket_frames_text(entry)
+        text = f"{text}\n{frames}" if text else frames
+        mime_type = mime_type or "websocket"
     return {
-        "text": content.get("text", ""),
-        "type": content.get("mimeType", "")
+        "text": text,
+        "type": mime_type
     }
 
 
@@ -105,7 +206,7 @@ def parse_har_file(har_file_path: str) -> Dict[Request, Dict[str, str]]:
         response_data = entry.get("response", {})
 
         formatted_request = format_request(request_data)
-        response_dict = format_response(response_data)
+        response_dict = format_response(response_data, entry)
 
         req_res_dict[formatted_request] = response_dict
 
@@ -184,8 +285,13 @@ def get_har_urls(har_file_path: str) -> List[Tuple[str, str, str, str]]:
         url = request.get("url")
         method = request.get("method", "GET")  # Default to 'GET' if method is missing
         response_format = response.get("content", {}).get("mimeType", "")
-        response_text = response.get("content", {}).get("text", "")
-        response_preview = response_text[:30] if response_text else ""
+        stream_summary = summarize_live_stream(entry)
+        if stream_summary is not None:
+            response_format = (response_format or "websocket") + LIVE_STREAM_LABEL
+            response_preview = stream_summary
+        else:
+            response_text = decode_content_text(response.get("content", {}))
+            response_preview = response_text[:30] if response_text else ""
 
         if url:
             parsed_url = urlparse(url)
@@ -197,6 +303,11 @@ def get_har_urls(har_file_path: str) -> List[Tuple[str, str, str, str]]:
 
             headers = request.get("headers", [])
             for header in headers:
+                # Skip browser-identity headers: real Chrome sends
+                # sec-ch-ua: "Google Chrome" on every request, which would
+                # match the "google" keyword and drop the whole capture.
+                if header.get("name", "").lower().startswith(browser_identity_headers):
+                    continue
                 request_text += header.get("name", "").lower()
                 request_text += header.get("value", "").lower()
 
