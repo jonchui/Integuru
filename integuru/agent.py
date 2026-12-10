@@ -59,6 +59,11 @@ class IntegrationAgent:
         Task:
         Given the above list of URLs, request types, and response formats, find the URL responsible for the action below:
         {self.prompt}
+
+        Entries marked "(live stream)" are Server-Sent Events or WebSocket connections; their preview
+        summarizes the events or frames they carried. A live stream can be the request that performs
+        the action (for example, a stream that reports progress and ends with a "done" event).
+        Prefer the request that performs the action over page loads that merely display the result.
         """
 
         response = llm.get_instance().invoke(
