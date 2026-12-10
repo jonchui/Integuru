@@ -6,8 +6,9 @@ REPO="$HOME/remote-hub/Integuru"
 STATE="$HOME/.courtly"
 VPS="root@76.13.122.158"
 mkdir -p "$STATE"; chmod 700 "$STATE"
-NEW=$("$REPO/.venv/bin/python" -c 'from courtly.auth import session_cookie_from_chrome as s; print(s())' 2>/dev/null) || {
-  echo "$(date) no CourtReserve login in Chrome"; exit 0; }
+cd "$REPO"
+NEW=$("$REPO/.venv/bin/python" -c 'from courtly.auth import session_cookie_from_chrome as s; print(s())' 2>"$STATE/last_error") || {
+  echo "$(date) could not read CourtReserve cookie: $(tail -1 "$STATE/last_error")"; exit 0; }
 HASH=$(printf %s "$NEW" | shasum -a 256 | cut -c1-16)
 [ "$HASH" = "$(cat "$STATE/last_hash" 2>/dev/null || true)" ] && exit 0
 printf %s "$NEW" | ssh -o BatchMode=yes -o ConnectTimeout=15 "$VPS" \
